@@ -6,95 +6,90 @@ import random
 import string
 from discord.ext import commands
 
-# ── Config ──────────────────────────────────────────────────────────────────
-PREFIX = "?"
-MOJANG_API = "https://api.mojang.com/users/profiles/minecraft/{}"
+# ── Config ───────────────────────────────────────────────────────────────────
+PREFIX       = "?"
+MOJANG_API   = "https://api.mojang.com/users/profiles/minecraft/{}"
+MC_CHARS     = string.ascii_lowercase + string.digits + "_"
 
-# Minecraft-valid characters (letters, digits, underscore)
-MC_CHARS = string.ascii_lowercase + string.digits + "_"
+SCAN_SAMPLE  = 1000   # how many names to check per ?usercheck letters call
+MAX_RESULTS  = 20     # stop after finding this many available names
+CONCURRENCY  = 10     # how many requests to fire at the same time
+REQUEST_DELAY = 0.05  # tiny delay between batches (seconds)
 
-# How many random names to try per ?usercheck letters call (scanning mode)
-SCAN_SAMPLE = 200   # raises/lowers API calls per command
-MAX_RESULTS  = 10   # stop reporting after this many available names found
-
-# Rate-limit: Mojang allows ~600 req/10 min → ~1 req/sec is safe
-REQUEST_DELAY = 1.1  # seconds between each API call
-
-# ── Bot setup ────────────────────────────────────────────────────────────────
+# ── Bot setup ─────────────────────────────────────────────────────────────────
 intents = discord.Intents.default()
 intents.message_content = True
-
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
-async def check_username(session: aiohttp.ClientSession, username: str) -> bool | None:
-    """
-    Returns:
-        True  → username IS taken (profile found)
-        False → username is NOT taken (404)
-        None  → API error / rate-limited
-    """
-    try:
-        async with session.get(MOJANG_API.format(username), timeout=aiohttp.ClientTimeout(total=5)) as r:
-            if r.status == 200:
-                return True
-            elif r.status == 404:
-                return False
-            else:
-                return None
-    except Exception:
-        return None
+# ── Helpers ───────────────────────────────────────────────────────────────────
+async def check_username(session, username, semaphore):
+    async with semaphore:
+        try:
+            async with session.get(
+                MOJANG_API.format(username),
+                timeout=aiohttp.ClientTimeout(total=5)
+            ) as r:
+                if r.status == 200:
+                    return username, True
+                elif r.status == 404:
+                    return username, False
+                elif r.status == 429:
+                    await asyncio.sleep(2)
+                    return username, None
+                else:
+                    return username, None
+        except Exception:
+            return username, None
 
 
-def generate_names(length: int, sample: int) -> list[str]:
-    """
-    If the total combinations <= sample, return ALL of them.
-    Otherwise return a random sample.
-    """
-    total = len(MC_CHARS) ** length
-    if total <= sample:
-        return ["".join(p) for p in itertools.product(MC_CHARS, repeat=length)]
-    return ["".join(random.choices(MC_CHARS, k=length)) for _ in range(sample)]
+async def check_batch(names, progress_callback=None):
+    semaphore = asyncio.Semaphore(CONCURRENCY)
+    available = []
+    checked   = 0
+    connector = aiohttp.TCPConnector(limit=CONCURRENCY)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        chunk_size = CONCURRENCY * 2
+        for i in range(0, len(names), chunk_size):
+            chunk = names[i:i + chunk_size]
+            tasks = [check_username(session, n, semaphore) for n in chunk]
+            results = await asyncio.gather(*tasks)
+            for name, status in results:
+                checked += 1
+                if status is False:
+                    available.append(name)
+            if progress_callback:
+                await progress_callback(checked, len(available))
+            if len(available) >= MAX_RESULTS:
+                break
+            await asyncio.sleep(REQUEST_DELAY)
+    return available
+
+
+def generate_names(min_len, max_len, sample):
+    all_names = []
+    for length in range(min_len, max_len + 1):
+        total = len(MC_CHARS) ** length
+        if total <= sample:
+            all_names += ["".join(p) for p in itertools.product(MC_CHARS, repeat=length)]
+        else:
+            all_names += ["".join(random.choices(MC_CHARS, k=length)) for _ in range(sample)]
+    random.shuffle(all_names)
+    return all_names
 
 
 # ── Commands ──────────────────────────────────────────────────────────────────
 @bot.command(name="usercheck")
 async def usercheck(ctx, *args):
-    """
-    ?usercheck <username>          — check one specific username
-    ?usercheck letters <len>       — scan that exact length  (e.g. 4)
-    ?usercheck letters <min> <max> — scan a length range     (e.g. 2 4)
-    """
-
-    # ── no arguments ──────────────────────────────────────────────────────────
     if not args:
-        embed = discord.Embed(
-            title="❓ How to use ?usercheck",
-            color=discord.Color.blurple()
-        )
-        embed.add_field(
-            name="Check a single username",
-            value="`?usercheck <username>`\nExample: `?usercheck Notch`",
-            inline=False
-        )
-        embed.add_field(
-            name="Scan by length",
-            value=(
-                "`?usercheck letters <length>` — exact length\n"
-                "`?usercheck letters <min> <max>` — length range\n"
-                "Example: `?usercheck letters 3` or `?usercheck letters 2 4`"
-            ),
-            inline=False
-        )
+        embed = discord.Embed(title="❓ How to use ?usercheck", color=discord.Color.blurple())
+        embed.add_field(name="Single username", value="`?usercheck <username>`\nExample: `?usercheck Notch`", inline=False)
+        embed.add_field(name="Scan by length",  value="`?usercheck letters <length>`\n`?usercheck letters <min> <max>`\nExample: `?usercheck letters 4` or `?usercheck letters 2 4`", inline=False)
         await ctx.send(embed=embed)
         return
 
-    # ── letters / range mode ──────────────────────────────────────────────────
     if args[0].lower() == "letters":
         remaining = args[1:]
-
-        # parse lengths
         try:
             if len(remaining) == 1:
                 min_len = max_len = int(remaining[0])
@@ -106,137 +101,78 @@ async def usercheck(ctx, *args):
             await ctx.send("⚠️ Usage: `?usercheck letters <length>` or `?usercheck letters <min> <max>`")
             return
 
-        # sanity-check lengths
         if not (1 <= min_len <= max_len <= 16):
             await ctx.send("⚠️ Lengths must be between **1** and **16**, and min ≤ max.")
             return
 
-        # collect names to check across all lengths in range
-        all_names = []
-        for length in range(min_len, max_len + 1):
-            all_names.extend(generate_names(length, SCAN_SAMPLE))
-
-        random.shuffle(all_names)
+        names = generate_names(min_len, max_len, SCAN_SAMPLE)
 
         embed = discord.Embed(
-            title=f"🔍 Scanning usernames — length {min_len}" + (f"–{max_len}" if min_len != max_len else ""),
-            description=(
-                f"Checking up to **{len(all_names)}** names · "
-                f"stopping after **{MAX_RESULTS}** available found.\n"
-                f"*(This may take a while — respecting Mojang rate limits)*"
-            ),
+            title=f"🔍 Scanning — length {min_len}" + (f"–{max_len}" if min_len != max_len else ""),
+            description=f"Checking **{len(names)}** names · {CONCURRENCY} at a time · stopping after **{MAX_RESULTS}** found…",
             color=discord.Color.orange()
         )
         msg = await ctx.send(embed=embed)
+        last_edit = [0]
 
-        available = []
-        checked   = 0
+        async def update_progress(checked, found):
+            now = asyncio.get_event_loop().time()
+            if now - last_edit[0] > 2:
+                last_edit[0] = now
+                embed.description = f"Checked **{checked}/{len(names)}** · Found **{found}** available so far…"
+                await msg.edit(embed=embed)
 
-        async with aiohttp.ClientSession() as session:
-            for name in all_names:
-                result = await check_username(session, name)
-                checked += 1
+        available = await check_batch(names, progress_callback=update_progress)
 
-                if result is False:          # ✅ not taken!
-                    available.append(name)
-                    if len(available) >= MAX_RESULTS:
-                        break
-
-                await asyncio.sleep(REQUEST_DELAY)
-
-                # live progress update every 10 checks
-                if checked % 10 == 0:
-                    embed.description = (
-                        f"Checked **{checked}/{len(all_names)}** · "
-                        f"Found **{len(available)}** available so far…"
-                    )
-                    await msg.edit(embed=embed)
-
-        # ── Final result ──────────────────────────────────────────────────────
         if available:
             result_embed = discord.Embed(
-                title=f"✅ Available Minecraft Usernames (length {min_len}" + (f"–{max_len})" if min_len != max_len else ")"),
+                title=f"✅ Available Usernames (length {min_len}" + (f"–{max_len})" if min_len != max_len else ")"),
                 description="\n".join(f"• `{n}`" for n in available),
                 color=discord.Color.green()
             )
-            result_embed.set_footer(text=f"Checked {checked} names · Stopped after {MAX_RESULTS} results")
+            result_embed.set_footer(text=f"Checked up to {len(names)} names · {CONCURRENCY} concurrent requests")
         else:
             result_embed = discord.Embed(
                 title="😔 No available usernames found",
-                description=f"Checked **{checked}** names — all were taken or errored.",
+                description=f"Checked **{len(names)}** names — all taken or errored.",
                 color=discord.Color.red()
             )
-
         await msg.edit(embed=result_embed)
         return
 
-    # ── single username mode ───────────────────────────────────────────────────
+    # single username
     username = args[0]
-
-    # Minecraft username rules: 3–16 chars, only letters/digits/underscore
     if not (3 <= len(username) <= 16 and all(c in MC_CHARS for c in username.lower())):
-        await ctx.send(
-            f"⚠️ **`{username}`** is not a valid Minecraft username.\n"
-            "Usernames must be **3–16 characters** using only letters, digits, or underscores."
-        )
+        await ctx.send(f"⚠️ **`{username}`** is not a valid Minecraft username.\nMust be **3–16 characters**: letters, digits, or underscores only.")
         return
 
+    checking_msg = await ctx.send(f"🔎 Checking `{username}`…")
+    semaphore = asyncio.Semaphore(1)
     async with aiohttp.ClientSession() as session:
-        checking_msg = await ctx.send(f"🔎 Checking `{username}`…")
-        result = await check_username(session, username)
+        _, result = await check_username(session, username, semaphore)
 
     if result is True:
-        embed = discord.Embed(
-            title="❌ Username Taken",
-            description=f"**`{username}`** is already registered to a Minecraft account.",
-            color=discord.Color.red()
-        )
+        embed = discord.Embed(title="❌ Username Taken", description=f"**`{username}`** is already registered.", color=discord.Color.red())
     elif result is False:
-        embed = discord.Embed(
-            title="✅ Username Available!",
-            description=f"**`{username}`** is **not** taken — it's free to use!",
-            color=discord.Color.green()
-        )
+        embed = discord.Embed(title="✅ Username Available!", description=f"**`{username}`** is free to use!", color=discord.Color.green())
     else:
-        embed = discord.Embed(
-            title="⚠️ API Error",
-            description="Could not reach the Mojang API. Try again in a moment.",
-            color=discord.Color.yellow()
-        )
-
+        embed = discord.Embed(title="⚠️ API Error", description="Could not reach Mojang API. Try again.", color=discord.Color.yellow())
     await checking_msg.edit(content=None, embed=embed)
 
 
 @bot.command(name="help")
 async def help_cmd(ctx):
-    embed = discord.Embed(
-        title="📖 Minecraft Username Checker — Commands",
-        color=discord.Color.blurple()
-    )
-    embed.add_field(
-        name="`?usercheck <username>`",
-        value="Check if a specific Minecraft username is available.\nExample: `?usercheck Notch`",
-        inline=False
-    )
-    embed.add_field(
-        name="`?usercheck letters <length>`",
-        value="Scan for available usernames of an exact length.\nExample: `?usercheck letters 4`",
-        inline=False
-    )
-    embed.add_field(
-        name="`?usercheck letters <min> <max>`",
-        value="Scan for available usernames within a length range.\nExample: `?usercheck letters 2 4`",
-        inline=False
-    )
-    embed.set_footer(text="Powered by the Mojang API")
+    embed = discord.Embed(title="📖 Commands", color=discord.Color.blurple())
+    embed.add_field(name="`?usercheck <username>`",          value="Check one username", inline=False)
+    embed.add_field(name="`?usercheck letters <length>`",    value="Scan exact length — e.g. `?usercheck letters 4`", inline=False)
+    embed.add_field(name="`?usercheck letters <min> <max>`", value="Scan a range — e.g. `?usercheck letters 2 4`", inline=False)
     await ctx.send(embed=embed)
 
 
-# ── Run ───────────────────────────────────────────────────────────────────────
 @bot.event
 async def on_ready():
     print(f"✅ Logged in as {bot.user} ({bot.user.id})")
-    await bot.change_presence(activity=discord.Game("?usercheck <name>"))
+    await bot.change_presence(activity=discord.Game("?usercheck <n>"))
 
 
 if __name__ == "__main__":
